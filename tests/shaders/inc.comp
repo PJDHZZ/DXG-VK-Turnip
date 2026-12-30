@@ -1,0 +1,4 @@
+#version 450
+// SPDX-License-Identifier: MIT
+layout(local_size_x=64) in; layout(binding=0) buffer B{uint n;uint v[];};
+void main(){atomicAdd(n,1);}

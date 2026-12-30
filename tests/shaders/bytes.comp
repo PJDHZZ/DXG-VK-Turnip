@@ -1,0 +1,12 @@
+#version 450
+// SPDX-License-Identifier: MIT
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+layout(local_size_x = 64) in;
+layout(std430, set = 0, binding = 0) readonly buffer A { uint8_t a[]; };
+layout(std430, set = 0, binding = 1) writeonly buffer B { uint8_t b[]; };
+layout(push_constant) uniform P { uint n, src, dst; };
+void main() {
+   uint i = gl_GlobalInvocationID.x;
+   if (i < n) b[dst + n - 1 - i] = a[src + i] ^ uint8_t(0x5a);
+}

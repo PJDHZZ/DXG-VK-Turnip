@@ -1,0 +1,1239 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PJDHZZ <97653915+PJDHZZ@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 19:33:50 +0900
+Subject: [PATCH 3/3] tu: add a kernel backend for the Windows Adreno driver
+ (/dev/dxg)
+
+The private data layouts are the ones used by the WSL path of
+src/freedreno/decode/replay.c.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/freedreno/vulkan/meson.build   |    5 +
+ src/freedreno/vulkan/tu_device.cc  |   30 +-
+ src/freedreno/vulkan/tu_device.h   |    5 +
+ src/freedreno/vulkan/tu_knl.cc     |   12 +
+ src/freedreno/vulkan/tu_knl.h      |    4 +
+ src/freedreno/vulkan/tu_knl_dxg.cc | 1006 ++++++++++++++++++++++++++++
+ src/freedreno/vulkan/tu_util.cc    |    2 +
+ 7 files changed, 1053 insertions(+), 11 deletions(-)
+ create mode 100644 src/freedreno/vulkan/tu_knl_dxg.cc
+
+diff --git a/src/freedreno/vulkan/meson.build b/src/freedreno/vulkan/meson.build
+index b019710..f3a6f27 100644
+--- a/src/freedreno/vulkan/meson.build
++++ b/src/freedreno/vulkan/meson.build
+@@ -132,6 +132,11 @@ if freedreno_kmds.contains('kgsl')
+   libtu_files += files('tu_knl_kgsl.cc')
+ endif
+ 
++if freedreno_kmds.contains('wsl')
++  tu_flags += '-DTU_HAS_DXG'
++  libtu_files += files('tu_knl_dxg.cc')
++endif
++
+ if freedreno_kmds.contains('msm')
+   tu_flags += '-DTU_HAS_MSM'
+   libtu_files += files('tu_knl_drm_msm.cc', 'tu_knl_drm.cc')
+diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.cc
+index 56de7ab..5bf1528 100644
+--- a/src/freedreno/vulkan/tu_device.cc
++++ b/src/freedreno/vulkan/tu_device.cc
+@@ -189,9 +189,16 @@ static const struct vk_instance_extension_table tu_instance_extensions_supported
+ } };
+ 
+ static bool
+-is_kgsl(struct tu_instance *instance)
++is_non_drm(struct tu_instance *instance)
+ {
+-   return strcmp(instance->knl->name, "kgsl") == 0;
++   return strcmp(instance->knl->name, "kgsl") == 0 ||
++          strcmp(instance->knl->name, "dxg") == 0;
++}
++
++static bool
++is_dxg(struct tu_instance *instance)
++{
++   return strcmp(instance->knl->name, "dxg") == 0;
+ }
+ 
+ static uint32_t
+@@ -222,7 +229,8 @@ get_device_extensions(const struct tu_physical_device *device,
+       .KHR_acceleration_structure = has_raytracing,
+       .KHR_bind_memory2 = true,
+       .KHR_buffer_device_address = true,
+-      .KHR_calibrated_timestamps = device->info->props.has_persistent_counter,
++      .KHR_calibrated_timestamps = device->info->props.has_persistent_counter &&
++                                   !is_dxg(device->instance),
+       .KHR_compute_shader_derivatives = true,
+       .KHR_copy_commands2 = true,
+       .KHR_create_renderpass2 = true,
+@@ -239,7 +247,7 @@ get_device_extensions(const struct tu_physical_device *device,
+       .KHR_external_fence = true,
+       .KHR_external_fence_fd = true,
+       .KHR_external_memory = true,
+-      .KHR_external_memory_fd = true,
++      .KHR_external_memory_fd = !is_dxg(device->instance),
+       .KHR_external_semaphore = true,
+       .KHR_external_semaphore_fd = true,
+       .KHR_format_feature_flags2 = true,
+@@ -341,7 +349,7 @@ get_device_extensions(const struct tu_physical_device *device,
+       .EXT_extended_dynamic_state = true,
+       .EXT_extended_dynamic_state2 = true,
+       .EXT_extended_dynamic_state3 = true,
+-      .EXT_external_memory_dma_buf = true,
++      .EXT_external_memory_dma_buf = !is_dxg(device->instance),
+       .EXT_filter_cubic = device->info->props.has_tex_filter_cubic,
+       .EXT_fragment_density_map = true,
+       .EXT_fragment_density_map_offset = true,
+@@ -365,14 +373,14 @@ get_device_extensions(const struct tu_physical_device *device,
+       .EXT_legacy_vertex_attributes = true,
+       .EXT_line_rasterization = true,
+       .EXT_load_store_op_none = true,
+-      .EXT_map_memory_placed = true,
++      .EXT_map_memory_placed = !is_dxg(device->instance),
+       .EXT_memory_budget = true,
+       .EXT_multi_draw = true,
+       .EXT_multisampled_render_to_single_sampled = true,
+       .EXT_mutable_descriptor_type = true,
+       .EXT_nested_command_buffer = true,
+       .EXT_non_seamless_cube_map = true,
+-      .EXT_physical_device_drm = !is_kgsl(device->instance),
++      .EXT_physical_device_drm = !is_non_drm(device->instance),
+       .EXT_pipeline_creation_cache_control = true,
+       .EXT_pipeline_creation_feedback = true,
+ #ifdef TU_USE_WSI_PLATFORM
+@@ -816,7 +824,7 @@ tu_get_features(struct tu_physical_device *pdevice,
+    features->legacyDithering = true;
+ 
+    /* VK_EXT_map_memory_placed */
+-   features->memoryMapPlaced = true;
++   features->memoryMapPlaced = !is_dxg(pdevice->instance);
+    features->memoryMapRangePlaced = false;
+    features->memoryUnmapReserve = true;
+ 
+@@ -2949,7 +2957,7 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
+       tu_memory_trace_init(device);
+ 
+    /* kgsl is not a drm device: */
+-   if (!is_kgsl(physical_device->instance) && (device->fd >= 0))
++   if (!is_non_drm(physical_device->instance) && (device->fd >= 0))
+       vk_device_set_drm_fd(&device->vk, device->fd);
+ 
+    struct tu6_global *global = NULL;
+@@ -3064,7 +3072,7 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
+                                 TU_BO_ALLOC_INTERNAL_RESOURCE |
+                                 tu_bo_ib_flags(device)),
+       "pipeline_suballoc");
+-   if (is_kgsl(physical_device->instance)) {
++   if (is_non_drm(physical_device->instance)) {
+       tu_bo_suballocator_init(&device->kgsl_profiling_suballoc, device,
+                               128 * 1024, TU_BO_ALLOC_INTERNAL_RESOURCE,
+                               "kgsl_profiling_suballoc");
+@@ -3185,7 +3193,7 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
+ 
+    device->perfcntrs = fd_perfcntr_state_alloc(
+       &physical_device->dev_id,
+-      is_kgsl(physical_device->instance) ? -1 : device->fd);
++      is_non_drm(physical_device->instance) ? -1 : device->fd);
+    if (!device->perfcntrs) {
+       result = vk_startup_errorf(device->instance, VK_ERROR_OUT_OF_HOST_MEMORY, "failed to allocate perfcounter state");
+       goto fail_autotune;
+diff --git a/src/freedreno/vulkan/tu_device.h b/src/freedreno/vulkan/tu_device.h
+index 5ef943a..b3b5349 100644
+--- a/src/freedreno/vulkan/tu_device.h
++++ b/src/freedreno/vulkan/tu_device.h
+@@ -112,11 +112,15 @@ struct tu_physical_device
+    int64_t master_minor;
+ 
+    int kgsl_dma_fd;
++   uint32_t dxg_adapter;
+    enum tu_kgsl_dma_type kgsl_dma_type;
+ 
+    uint32_t gmem_size;
+    uint64_t gmem_base;
+ 
++   /* Never use the binning pass unless TU_DEBUG=forcebin is set. */
++   bool avoid_hw_binning;
++
+    uint32_t usable_gmem_size_gmem;
+    struct fd6_gmem_config config_gmem, config_sysmem;
+ 
+@@ -346,6 +350,7 @@ struct tu_device
+ 
+    struct tu_bo *global_bo;
+    struct tu6_global *global_bo_map;
++   struct tu_dxg_device *dxg;
+ 
+    struct tu_bo *null_accel_struct_bo;
+ 
+diff --git a/src/freedreno/vulkan/tu_knl.cc b/src/freedreno/vulkan/tu_knl.cc
+index d1435cd..c4c4e95 100644
+--- a/src/freedreno/vulkan/tu_knl.cc
++++ b/src/freedreno/vulkan/tu_knl.cc
+@@ -364,6 +364,18 @@ tu_enumerate_devices(struct vk_instance *vk_instance)
+       mesa_logi("Found compatible device '%s'.", path);
+ 
+    return result;
++#elif defined(TU_HAS_DXG)
++   struct tu_instance *instance =
++      container_of(vk_instance, struct tu_instance, vk);
++
++   int fd = open("/dev/dxg", O_RDWR | O_CLOEXEC);
++   if (fd < 0)
++      return VK_ERROR_INCOMPATIBLE_DRIVER;
++
++   VkResult result = tu_knl_dxg_load(instance, fd);
++   if (result != VK_SUCCESS)
++      close(fd);
++   return result;
+ #else
+    return VK_ERROR_INCOMPATIBLE_DRIVER;
+ #endif
+diff --git a/src/freedreno/vulkan/tu_knl.h b/src/freedreno/vulkan/tu_knl.h
+index 27f035f..2c8f0cd 100644
+--- a/src/freedreno/vulkan/tu_knl.h
++++ b/src/freedreno/vulkan/tu_knl.h
+@@ -58,6 +58,9 @@ struct tu_bo {
+     */
+    int shared_fd;
+ #endif
++#ifdef TU_HAS_DXG
++   uint32_t dxg_alloc; /* D3DKMT allocation handle */
++#endif
+ 
+    bool implicit_sync : 1;
+    bool never_unmap : 1;
+@@ -269,6 +272,7 @@ void tu_sparse_vma_finish(struct tu_device *device,
+                           struct tu_sparse_vma *vma);
+ 
+ VkResult tu_knl_kgsl_load(struct tu_instance *instance, int fd);
++VkResult tu_knl_dxg_load(struct tu_instance *instance, int fd);
+ 
+ struct _drmVersion;
+ VkResult tu_knl_drm_msm_load(struct tu_instance *instance,
+diff --git a/src/freedreno/vulkan/tu_knl_dxg.cc b/src/freedreno/vulkan/tu_knl_dxg.cc
+new file mode 100644
+index 0000000..ae97602
+--- /dev/null
++++ b/src/freedreno/vulkan/tu_knl_dxg.cc
+@@ -0,0 +1,1006 @@
++/*
++ * Copyright © 2022 Igalia S.L.
++ * SPDX-License-Identifier: MIT
++ *
++ * Turnip on the Windows (WDDM2) Adreno kernel driver, through /dev/dxg.
++ *
++ * The driver-private data layouts are taken from the WSL path of
++ * src/freedreno/decode/replay.c, hence the copyright line above. Only one hardware queue is supported and
++ * completion is tracked with a sequence number written by the GPU.
++ */
++
++#include <errno.h>
++#include <fcntl.h>
++#include <stddef.h>
++#include <sys/ioctl.h>
++#include <unistd.h>
++
++#define __KERNEL__
++#include "drm-uapi/d3dkmthk.h"
++#undef __KERNEL__
++
++#include "util/os_time.h"
++#include "util/timespec.h"
++#include "util/u_debug.h"
++#include "util/u_idalloc.h"
++#include "util/vma.h"
++#include "vk_util.h"
++
++#include "tu_cmd_buffer.h"
++#include "tu_cs.h"
++#include "tu_device.h"
++#include "tu_knl.h"
++#include "tu_queue.h"
++#include "tu_rmv.h"
++
++#define DXG_STATUS_PENDING 0x103
++#define DXG_FENCE_SLOTS 1024
++#define DXG_FENCE_SLOT_DWORDS 8
++/* Upper bound for the private data of one submit, in bytes. We declare it when
++ * the context is created. Going over it by a single byte loses the device. */
++#define DXG_SUBMIT_PRIV_MAX 0xc1c
++
++/* GPU VA ranges handed out by us. Allocations that must not straddle a 4GB
++ * boundary come from the low range. */
++#define DXG_VA_LOW_START 0x10000000ull
++#define DXG_VA_LOW_SIZE 0xe0000000ull
++#define DXG_VA_START 0x100000000ull
++#define DXG_VA_SIZE 0x1000000000ull
++
++struct dxg_alloc_priv {
++   uint32_t struct_size;
++   uint32_t pad0;
++   uint32_t unk0; /* 1 */
++   uint32_t pad1;
++   uint64_t size;
++   uint32_t alignment;
++   uint32_t pad2[5];
++   uint64_t allocated_size;
++   uint32_t unk1; /* 1 */
++   uint32_t pad3[2];
++   uint32_t unk2; /* 61 */
++   uint32_t pad4[19];
++   uint32_t unk3; /* 1 */
++   uint32_t pad5[2];
++   uint32_t unk4; /* 1 */
++   uint32_t pad6[11];
++   uint32_t unk5; /* 3 */
++   uint32_t pad7[4];
++   uint32_t size_2;
++   uint32_t unk6; /* 1 */
++   uint32_t size_3;
++   uint32_t size_4;
++   uint32_t unk7; /* 1 */
++   uint32_t pad8[14];
++};
++static_assert(sizeof(struct dxg_alloc_priv) == 304, "");
++static_assert(offsetof(struct dxg_alloc_priv, unk1) == 56, "");
++static_assert(offsetof(struct dxg_alloc_priv, unk3) == 148, "");
++static_assert(offsetof(struct dxg_alloc_priv, unk5) == 208, "");
++static_assert(offsetof(struct dxg_alloc_priv, unk7) == 244, "");
++
++struct dxg_ib {
++   uint32_t pad0;
++   uint32_t size_dwords;
++   uint32_t iova_lo, iova_hi;
++   uint32_t pad1[2];
++};
++
++struct dxg_submit_priv {
++   uint32_t magic0; /* 0xccaabbee */
++   uint32_t pad0;
++   uint32_t struct_size;
++   uint32_t pad1;
++   uint32_t datas_count;
++   uint32_t pad2[8];
++   uint32_t magic1; /* 0xfadcab02 */
++   uint32_t data_size;
++   uint32_t unk1; /* 0xcccc0001 */
++   uint32_t cmdbuf_size;
++   uint32_t pad3[8];
++   uint32_t ib_count;
++   uint32_t pad4[9];
++   struct dxg_ib ibs[];
++};
++static_assert(offsetof(struct dxg_submit_priv, magic1) == 0x34, "");
++static_assert(offsetof(struct dxg_submit_priv, ibs) == 0x8c, "");
++static_assert(sizeof(struct dxg_ib) == 24, "");
++
++/* As many IBs as fit, minus the fence IB we append. */
++#define DXG_MAX_IBS                                                            \
++   ((DXG_SUBMIT_PRIV_MAX - offsetof(struct dxg_submit_priv, ibs)) /            \
++       sizeof(struct dxg_ib) - 1)
++static_assert(DXG_MAX_IBS == 122, "");
++
++struct dxg_mem {
++   struct d3dkmthandle handle;
++   uint64_t iova;
++   uint64_t size;
++   void *map;
++};
++
++struct tu_dxg_device {
++   int fd;
++   struct d3dkmthandle adapter;
++   struct d3dkmthandle device;
++   struct d3dkmthandle context;
++   struct d3dkmthandle paging_queue;
++   volatile uint64_t *paging_fence;
++
++   mtx_t mutex;
++   struct util_vma_heap vma_low, vma;
++   struct util_idalloc ids;
++
++   struct dxg_mem fence;
++   uint32_t last_seqno;
++   uint32_t max_ibs;
++
++   /* TU_DXG_TRACE: number of IBs in the last submit that carry markers */
++   bool trace;
++   uint32_t trace_count;
++};
++
++static int
++dxg_ioctl(int fd, unsigned long request, void *arg)
++{
++   int ret;
++   do {
++      ret = ioctl(fd, request, arg);
++   } while (ret == -1 && (errno == EINTR || errno == EAGAIN));
++   return ret;
++}
++
++static bool
++dxg_wait_paging(struct tu_dxg_device *dxg, uint64_t value)
++{
++   int64_t end = os_time_get_nano() + 10ll * 1000000000ll;
++   while (*dxg->paging_fence < value) {
++      if (os_time_get_nano() > end)
++         return false;
++      usleep(20);
++   }
++   return true;
++}
++
++static void
++dxg_mem_free(struct tu_dxg_device *dxg, struct dxg_mem *mem)
++{
++   if (mem->map) {
++      struct d3dkmt_unlock2 unlock = { .device = dxg->device,
++                                       .allocation = mem->handle };
++      dxg_ioctl(dxg->fd, LX_DXUNLOCK2, &unlock);
++   }
++   if (mem->iova) {
++      struct d3dkmt_freegpuvirtualaddress free_va = {
++         .adapter = dxg->adapter,
++         .base_address = mem->iova,
++         .size = mem->size,
++      };
++      dxg_ioctl(dxg->fd, LX_DXFREEGPUVIRTUALADDRESS, &free_va);
++   }
++   if (mem->handle.v) {
++      struct d3dkmt_destroyallocation2 destroy = {};
++      destroy.device = dxg->device;
++      destroy.allocations = &mem->handle;
++      destroy.alloc_count = 1;
++      dxg_ioctl(dxg->fd, LX_DXDESTROYALLOCATION2, &destroy);
++   }
++   if (mem->iova) {
++      mtx_lock(&dxg->mutex);
++      util_vma_heap_free(mem->iova < DXG_VA_START ? &dxg->vma_low : &dxg->vma,
++                         mem->iova, mem->size);
++      mtx_unlock(&dxg->mutex);
++   }
++   memset(mem, 0, sizeof(*mem));
++}
++
++/* Returns NULL on success or the name of the failing step. */
++static const char *
++dxg_mem_alloc(struct tu_dxg_device *dxg, struct dxg_mem *mem, uint64_t size,
++              uint64_t align, bool low)
++{
++   memset(mem, 0, sizeof(*mem));
++   size = align64(size, 4096);
++   if (size > UINT32_MAX)
++      return "size";
++
++   struct dxg_alloc_priv priv = {};
++   priv.struct_size = sizeof(priv);
++   priv.size = size;
++   priv.alignment = 4096;
++   priv.unk0 = priv.unk1 = priv.unk3 = priv.unk4 = priv.unk6 = priv.unk7 = 1;
++   priv.unk2 = 61;
++   priv.unk5 = 3;
++   priv.size_2 = priv.size_3 = priv.size_4 = size;
++
++   struct d3dddi_allocationinfo2 info = {};
++   info.priv_drv_data = &priv;
++   info.priv_drv_data_size = sizeof(priv);
++
++   struct d3dkmt_createallocation create = {};
++   create.device = dxg->device;
++   create.alloc_count = 1;
++   create.allocation_info = &info;
++   if (dxg_ioctl(dxg->fd, LX_DXCREATEALLOCATION, &create) < 0)
++      return "CREATEALLOCATION";
++   mem->handle = info.allocation;
++   if (priv.allocated_size < size) {
++      dxg_mem_free(dxg, mem);
++      return "allocated_size";
++   }
++
++   align = MAX2(align, size >= (1 << 20) ? (1 << 20) : 4096);
++   mtx_lock(&dxg->mutex);
++   uint64_t iova =
++      util_vma_heap_alloc(low ? &dxg->vma_low : &dxg->vma, size, align);
++   mtx_unlock(&dxg->mutex);
++   if (!iova) {
++      dxg_mem_free(dxg, mem);
++      return "GPU VA space";
++   }
++
++   struct d3dddi_mapgpuvirtualaddress map = {};
++   map.paging_queue = dxg->paging_queue;
++   map.base_address = iova;
++   map.allocation = mem->handle;
++   map.size_in_pages = size / 4096;
++   map.protection.write = 1;
++   map.protection.execute = 1;
++   int ret = dxg_ioctl(dxg->fd, LX_DXMAPGPUVIRTUALADDRESS, &map);
++   mem->iova = iova;
++   mem->size = size;
++   if (ret < 0 || map.virtual_address != iova) {
++      dxg_mem_free(dxg, mem);
++      return "MAPGPUVIRTUALADDRESS";
++   }
++
++   uint32_t priority = 0;
++   struct d3dddi_makeresident resident = {};
++   resident.paging_queue = dxg->paging_queue;
++   resident.alloc_count = 1;
++   resident.allocation_list = &mem->handle;
++   resident.priority_list = &priority;
++   ret = dxg_ioctl(dxg->fd, LX_DXMAKERESIDENT, &resident);
++   if (ret < 0) {
++      dxg_mem_free(dxg, mem);
++      return "MAKERESIDENT";
++   }
++   if (!dxg_wait_paging(dxg, MAX2(map.paging_fence_value,
++                                  resident.paging_fence_value))) {
++      dxg_mem_free(dxg, mem);
++      return "paging fence";
++   }
++
++   struct d3dkmt_lock2 lock = {};
++   lock.device = dxg->device;
++   lock.allocation = mem->handle;
++   if (dxg_ioctl(dxg->fd, LX_DXLOCK2, &lock) < 0 || !lock.data) {
++      dxg_mem_free(dxg, mem);
++      return "LOCK2";
++   }
++   mem->map = lock.data;
++   return NULL;
++}
++
++static void
++dxg_device_finish(struct tu_device *dev)
++{
++   struct tu_dxg_device *dxg = dev->dxg;
++   if (!dxg)
++      return;
++
++   dxg_mem_free(dxg, &dxg->fence);
++   if (dxg->paging_queue.v) {
++      struct d3dddi_destroypagingqueue req = { dxg->paging_queue };
++      dxg_ioctl(dxg->fd, LX_DXDESTROYPAGINGQUEUE, &req);
++   }
++   if (dxg->context.v) {
++      struct d3dkmt_destroycontext req = { dxg->context };
++      dxg_ioctl(dxg->fd, LX_DXDESTROYCONTEXT, &req);
++   }
++   if (dxg->device.v) {
++      struct d3dkmt_destroydevice req = { dxg->device };
++      dxg_ioctl(dxg->fd, LX_DXDESTROYDEVICE, &req);
++   }
++   util_idalloc_fini(&dxg->ids);
++   util_vma_heap_finish(&dxg->vma);
++   util_vma_heap_finish(&dxg->vma_low);
++   mtx_destroy(&dxg->mutex);
++   free(dxg);
++   dev->dxg = NULL;
++}
++
++static VkResult
++dxg_device_init(struct tu_device *dev)
++{
++   const char *step;
++   struct tu_dxg_device *dxg =
++      (struct tu_dxg_device *) calloc(1, sizeof(*dxg));
++   if (!dxg)
++      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
++
++   dev->fd = dev->physical_device->local_fd;
++   dev->dxg = dxg;
++   dxg->fd = dev->fd;
++   dxg->adapter.v = dev->physical_device->dxg_adapter;
++   mtx_init(&dxg->mutex, mtx_plain);
++   util_vma_heap_init(&dxg->vma_low, DXG_VA_LOW_START, DXG_VA_LOW_SIZE);
++   util_vma_heap_init(&dxg->vma, DXG_VA_START, DXG_VA_SIZE);
++   util_idalloc_init(&dxg->ids, 256);
++   util_idalloc_alloc(&dxg->ids); /* handle 0 is invalid */
++
++   struct d3dkmt_createdevice create_device = {};
++   create_device.adapter = dxg->adapter;
++   step = "CREATEDEVICE";
++   if (dxg_ioctl(dxg->fd, LX_DXCREATEDEVICE, &create_device) < 0)
++      goto fail;
++   dxg->device = create_device.device;
++
++   {
++      uint32_t priv[16] = { 0, 1, 2, 0x2000, 0, 0, 0, DXG_SUBMIT_PRIV_MAX };
++      struct d3dkmt_createcontextvirtual create_context = {};
++      create_context.device = dxg->device;
++      create_context.engine_affinity = 1;
++      create_context.priv_drv_data = priv;
++      create_context.priv_drv_data_size = sizeof(priv);
++      create_context.client_hint = (enum d3dkmt_clienthint) 16;
++      step = "CREATECONTEXTVIRTUAL";
++      if (dxg_ioctl(dxg->fd, LX_DXCREATECONTEXTVIRTUAL, &create_context) < 0)
++         goto fail;
++      dxg->context = create_context.context;
++   }
++
++   {
++      struct d3dkmt_createpagingqueue create_queue = {};
++      create_queue.device = dxg->device;
++      create_queue.priority = _D3DDDI_PAGINGQUEUE_PRIORITY_NORMAL;
++      step = "CREATEPAGINGQUEUE";
++      if (dxg_ioctl(dxg->fd, LX_DXCREATEPAGINGQUEUE, &create_queue) < 0)
++         goto fail;
++      dxg->paging_queue = create_queue.paging_queue;
++      dxg->paging_fence =
++         (volatile uint64_t *) create_queue.fence_cpu_virtual_address;
++   }
++
++   step = dxg_mem_alloc(dxg, &dxg->fence,
++                        4096 + DXG_FENCE_SLOTS * DXG_FENCE_SLOT_DWORDS * 4,
++                        4096, true);
++   if (step)
++      goto fail;
++   memset(dxg->fence.map, 0, dxg->fence.size);
++   dxg->max_ibs = CLAMP(debug_get_num_option("TU_DXG_MAX_IBS", DXG_MAX_IBS), 1,
++                        DXG_MAX_IBS);
++   dxg->trace = debug_get_bool_option("TU_DXG_TRACE", false);
++
++   return VK_SUCCESS;
++
++fail:
++   dxg_device_finish(dev);
++   return vk_startup_errorf(dev->instance, VK_ERROR_INITIALIZATION_FAILED,
++                            "dxg device init failed at %s (%s)", step,
++                            strerror(errno));
++}
++
++static int
++dxg_get_gpu_timestamp(struct tu_device *dev, uint64_t *ts)
++{
++   return -ENOSYS;
++}
++
++static int
++dxg_get_suspend_count(struct tu_device *dev, uint64_t *suspend_count)
++{
++   *suspend_count = 0;
++   return 0;
++}
++
++static VkResult
++dxg_check_status(struct tu_device *dev)
++{
++   struct d3dkmt_getdevicestate state = {};
++   state.device = dev->dxg->device;
++   state.state_type = (enum d3dkmt_devicestate_type) 1; /* execution */
++   if (dxg_ioctl(dev->fd, LX_DXGETDEVICESTATE, &state) < 0)
++      return vk_device_set_lost(&dev->vk, "GETDEVICESTATE failed");
++   if (state.execution_state != _D3DKMT_DEVICEEXECUTION_ACTIVE)
++      return vk_device_set_lost(&dev->vk, "GPU fault or reset (state %d)",
++                                (int) state.execution_state);
++   return VK_SUCCESS;
++}
++
++static int
++dxg_submitqueue_new(struct tu_device *dev, struct tu_queue *queue)
++{
++   queue->msm_queue_id = 0;
++   return 0;
++}
++
++static void
++dxg_submitqueue_close(struct tu_device *dev, struct tu_queue *queue)
++{
++}
++
++static VkResult
++dxg_bo_init(struct tu_device *dev, struct vk_object_base *base,
++            struct tu_bo **out_bo, uint64_t size, uint64_t align,
++            uint64_t client_iova, VkMemoryPropertyFlags mem_property,
++            enum tu_bo_alloc_flags flags, struct tu_sparse_vma *lazy_vma,
++            const char *name)
++{
++   struct tu_dxg_device *dxg = dev->dxg;
++
++   if (client_iova || lazy_vma || (flags & TU_BO_ALLOC_SHAREABLE))
++      return vk_error(dev, VK_ERROR_FEATURE_NOT_PRESENT);
++
++   struct dxg_mem mem;
++   const char *step = dxg_mem_alloc(dxg, &mem, size, align,
++                                    flags & TU_BO_ALLOC_NO_32B_ROLLOVER);
++   if (step)
++      return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
++                       "dxg allocation of %" PRIu64 " bytes failed at %s (%s)",
++                       size, step, strerror(errno));
++
++   mtx_lock(&dxg->mutex);
++   uint32_t id = util_idalloc_alloc(&dxg->ids);
++   mtx_unlock(&dxg->mutex);
++
++   struct tu_bo *bo = tu_device_lookup_bo(dev, id);
++   assert(bo && bo->gem_handle == 0);
++   *bo = (struct tu_bo) {
++      .gem_handle = id,
++      .size = mem.size,
++      .iova = mem.iova,
++      .map = mem.map,
++      .name = tu_debug_bos_add(dev, mem.size, name),
++      .refcnt = 1,
++      .dxg_alloc = mem.handle.v,
++      .never_unmap = true,
++      .base = base,
++   };
++
++   tu_dump_bo_init(dev, bo);
++   *out_bo = bo;
++
++   TU_RMV(bo_allocate, dev, bo);
++   if (flags & TU_BO_ALLOC_INTERNAL_RESOURCE) {
++      TU_RMV(internal_resource_create, dev, bo);
++      TU_RMV(resource_name, dev, bo, name);
++   }
++   return VK_SUCCESS;
++}
++
++static VkResult
++dxg_bo_init_dmabuf(struct tu_device *dev, struct tu_bo **out_bo, uint64_t size,
++                   uint64_t align, enum tu_bo_alloc_flags flags, int fd)
++{
++   return vk_error(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE);
++}
++
++static int
++dxg_bo_export_dmabuf(struct tu_device *dev, struct tu_bo *bo)
++{
++   return -1;
++}
++
++static VkResult
++dxg_bo_map(struct tu_device *dev, struct tu_bo *bo, void *placed_addr)
++{
++   /* BOs are mapped for their whole lifetime. */
++   return vk_error(dev, VK_ERROR_MEMORY_MAP_FAILED);
++}
++
++static void
++dxg_bo_allow_dump(struct tu_device *dev, struct tu_bo *bo)
++{
++}
++
++static void
++dxg_bo_finish(struct tu_device *dev, struct tu_bo *bo)
++{
++   struct tu_dxg_device *dxg = dev->dxg;
++   assert(bo->gem_handle);
++
++   if (!p_atomic_dec_zero(&bo->refcnt))
++      return;
++
++   tu_debug_bos_del(dev, bo);
++   tu_dump_bo_del(dev, bo);
++   TU_RMV(bo_destroy, dev, bo);
++
++   uint32_t id = bo->gem_handle;
++   struct dxg_mem mem = {};
++   mem.handle.v = bo->dxg_alloc;
++   mem.iova = bo->iova;
++   mem.size = bo->size;
++   mem.map = bo->map;
++
++   /* Tell sparse array that entry is free */
++   memset(bo, 0, sizeof(*bo));
++   dxg_mem_free(dxg, &mem);
++
++   mtx_lock(&dxg->mutex);
++   util_idalloc_free(&dxg->ids, id);
++   mtx_unlock(&dxg->mutex);
++}
++
++static VkResult
++dxg_sparse_vma_init(struct tu_device *dev, struct vk_object_base *base,
++                    struct tu_sparse_vma *out_vma, uint64_t *out_iova,
++                    enum tu_sparse_vma_flags flags, uint64_t size,
++                    uint64_t align, uint64_t client_iova)
++{
++   return vk_error(dev, VK_ERROR_FEATURE_NOT_PRESENT);
++}
++
++static void
++dxg_sparse_vma_finish(struct tu_device *dev, struct tu_sparse_vma *vma)
++{
++}
++
++/* Fences */
++
++static bool
++dxg_seqno_passed(struct tu_dxg_device *dxg, uint32_t seqno)
++{
++   uint32_t done = *(volatile uint32_t *) dxg->fence.map;
++   return (int32_t) (done - seqno) >= 0;
++}
++
++static VkResult
++dxg_wait_seqno(struct tu_device *dev, uint32_t seqno, uint64_t abs_timeout_ns)
++{
++   struct tu_dxg_device *dxg = dev->dxg;
++   uint64_t start = os_time_get_nano(), next_check = start + 500000000ull;
++
++   while (!dxg_seqno_passed(dxg, seqno)) {
++      uint64_t now = os_time_get_nano();
++      if (now >= abs_timeout_ns)
++         return VK_TIMEOUT;
++      if (now >= next_check) {
++         VkResult result = dxg_check_status(dev);
++         if (result != VK_SUCCESS)
++            return result;
++         next_check = now + 500000000ull;
++      }
++      if (now - start > 100000)
++         usleep(now - start > 5000000 ? 200 : 20);
++   }
++   /* Order later reads of GPU-written data after the fence read. */
++   __sync_synchronize();
++   return VK_SUCCESS;
++}
++
++static VkResult
++dxg_queue_wait_fence(struct tu_queue *queue, uint32_t fence,
++                     uint64_t timeout_ns)
++{
++   uint64_t now = os_time_get_nano();
++   return dxg_wait_seqno(queue->device, fence,
++                         timeout_ns > UINT64_MAX - now ? UINT64_MAX
++                                                       : now + timeout_ns);
++}
++
++enum dxg_sync_state {
++   DXG_SYNC_UNSIGNALED,
++   DXG_SYNC_SIGNALED,
++   DXG_SYNC_SEQNO,
++};
++
++struct dxg_sync {
++   struct vk_sync vk;
++   enum dxg_sync_state state;
++   uint32_t seqno;
++};
++
++static VkResult
++dxg_sync_init(struct vk_device *device, struct vk_sync *sync,
++              uint64_t initial_value)
++{
++   struct dxg_sync *s = container_of(sync, struct dxg_sync, vk);
++   s->state = initial_value ? DXG_SYNC_SIGNALED : DXG_SYNC_UNSIGNALED;
++   return VK_SUCCESS;
++}
++
++static void
++dxg_sync_finish(struct vk_device *device, struct vk_sync *sync)
++{
++}
++
++static VkResult
++dxg_sync_reset(struct vk_device *device, struct vk_sync *sync)
++{
++   container_of(sync, struct dxg_sync, vk)->state = DXG_SYNC_UNSIGNALED;
++   return VK_SUCCESS;
++}
++
++static VkResult
++dxg_sync_move(struct vk_device *device, struct vk_sync *dst,
++              struct vk_sync *src)
++{
++   struct dxg_sync *d = container_of(dst, struct dxg_sync, vk);
++   struct dxg_sync *s = container_of(src, struct dxg_sync, vk);
++   d->state = s->state;
++   d->seqno = s->seqno;
++   s->state = DXG_SYNC_UNSIGNALED;
++   return VK_SUCCESS;
++}
++
++static VkResult
++dxg_sync_wait_many(struct vk_device *_device, uint32_t wait_count,
++                   const struct vk_sync_wait *waits,
++                   enum vk_sync_wait_flags wait_flags,
++                   uint64_t abs_timeout_ns)
++{
++   struct tu_device *dev = container_of(_device, struct tu_device, vk);
++   uint64_t next_check = os_time_get_nano() + 500000000ull;
++
++   if (wait_flags & VK_SYNC_WAIT_PENDING)
++      return VK_SUCCESS;
++
++   while (true) {
++      uint32_t done = 0;
++      for (uint32_t i = 0; i < wait_count; i++) {
++         struct dxg_sync *s = container_of(waits[i].sync, struct dxg_sync, vk);
++         enum dxg_sync_state state = p_atomic_read(&s->state);
++         if (state == DXG_SYNC_SIGNALED ||
++             (state == DXG_SYNC_SEQNO && dxg_seqno_passed(dev->dxg, s->seqno)))
++            done++;
++      }
++      if (done == wait_count || (done && (wait_flags & VK_SYNC_WAIT_ANY))) {
++         __sync_synchronize();
++         return VK_SUCCESS;
++      }
++
++      uint64_t now = os_time_get_nano();
++      if (now >= abs_timeout_ns)
++         return VK_TIMEOUT;
++      if (now >= next_check) {
++         if (dev->dxg->trace)
++            mesa_logi("dxg: seqno %u/%u, IB progress %u/%u",
++                      *(volatile uint32_t *) dev->dxg->fence.map,
++                      dev->dxg->last_seqno,
++                      ((volatile uint32_t *) dev->dxg->fence.map)[1],
++                      dev->dxg->trace_count);
++         VkResult result = dxg_check_status(dev);
++         if (result != VK_SUCCESS)
++            return result;
++         next_check = now + 500000000ull;
++      }
++      usleep(20);
++   }
++}
++
++static VkResult
++dxg_sync_wait(struct vk_device *device, struct vk_sync *sync,
++              uint64_t wait_value, enum vk_sync_wait_flags wait_flags,
++              uint64_t abs_timeout_ns)
++{
++   struct vk_sync_wait wait = {};
++   wait.sync = sync;
++   return dxg_sync_wait_many(device, 1, &wait, wait_flags, abs_timeout_ns);
++}
++
++static const struct vk_sync_type dxg_sync_type = {
++   .size = sizeof(struct dxg_sync),
++   .features = (enum vk_sync_features)
++               (VK_SYNC_FEATURE_BINARY |
++                VK_SYNC_FEATURE_GPU_WAIT |
++                VK_SYNC_FEATURE_GPU_MULTI_WAIT |
++                VK_SYNC_FEATURE_CPU_WAIT |
++                VK_SYNC_FEATURE_CPU_RESET |
++                VK_SYNC_FEATURE_WAIT_ANY |
++                VK_SYNC_FEATURE_WAIT_PENDING),
++   .init = dxg_sync_init,
++   .finish = dxg_sync_finish,
++   .reset = dxg_sync_reset,
++   .move = dxg_sync_move,
++   .wait = dxg_sync_wait,
++   .wait_many = dxg_sync_wait_many,
++};
++
++/* Submission */
++
++struct dxg_submit {
++   struct util_dynarray ibs;
++   struct util_dynarray cpu; /* uint32_t *, only for TU_DXG_TRACE */
++};
++
++static void *
++dxg_submit_create(struct tu_device *dev)
++{
++   return vk_zalloc(&dev->vk.alloc, sizeof(struct dxg_submit), 8,
++                    VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
++}
++
++static void
++dxg_submit_finish(struct tu_device *dev, void *_submit)
++{
++   struct dxg_submit *submit = (struct dxg_submit *) _submit;
++   util_dynarray_fini(&submit->ibs);
++   util_dynarray_fini(&submit->cpu);
++   vk_free(&dev->vk.alloc, submit);
++}
++
++static void
++dxg_submit_add_entries(struct tu_device *dev, void *_submit,
++                       struct tu_cs_entry *entries, unsigned num_entries)
++{
++   struct dxg_submit *submit = (struct dxg_submit *) _submit;
++   for (unsigned i = 0; i < num_entries; i++) {
++      if (!entries[i].size)
++         continue;
++      uint64_t iova = entries[i].bo->iova + entries[i].offset;
++      struct dxg_ib ib = {};
++      ib.size_dwords = entries[i].size / 4;
++      ib.iova_lo = (uint32_t) iova;
++      ib.iova_hi = (uint32_t) (iova >> 32);
++      util_dynarray_append(&submit->ibs, ib);
++      if (dev->dxg->trace) {
++         uint32_t *cpu =
++            (uint32_t *) ((char *) entries[i].bo->map + entries[i].offset);
++         util_dynarray_append(&submit->cpu, cpu);
++      }
++   }
++}
++
++static void
++dxg_submit_add_bind(struct tu_device *dev, void *_submit,
++                    struct tu_sparse_vma *vma, uint64_t vma_offset,
++                    struct tu_bo *bo, uint64_t bo_offset, uint64_t size)
++{
++   UNREACHABLE("sparse binding is not supported on dxg");
++}
++
++static int
++dxg_submit_ibs(struct tu_dxg_device *dxg, const struct dxg_ib *ibs,
++               uint32_t count)
++{
++   alignas(8) uint8_t data[DXG_SUBMIT_PRIV_MAX];
++   struct dxg_submit_priv &priv = *(struct dxg_submit_priv *) data;
++   uint32_t size = offsetof(struct dxg_submit_priv, ibs) + count * sizeof(*ibs);
++   assert(size <= sizeof(data));
++
++   memset(&priv, 0, offsetof(struct dxg_submit_priv, ibs));
++   priv.magic0 = 0xccaabbee;
++   priv.struct_size = size;
++   priv.datas_count = 1;
++   priv.magic1 = 0xfadcab02;
++   priv.data_size = size - offsetof(struct dxg_submit_priv, magic1);
++   priv.unk1 = 0xcccc0001;
++   priv.cmdbuf_size = size - offsetof(struct dxg_submit_priv, unk1);
++   priv.ib_count = count;
++   memcpy(priv.ibs, ibs, count * sizeof(*ibs));
++
++   struct d3dkmt_submitcommand req = {};
++   req.command_buffer = ibs[0].iova_lo | (uint64_t) ibs[0].iova_hi << 32;
++   req.command_length = ibs[0].size_dwords * 4;
++   req.broadcast_context_count = 1;
++   req.broadcast_context[0] = dxg->context;
++   req.priv_drv_data = &priv;
++   req.priv_drv_data_size = size;
++
++   __sync_synchronize();
++   return dxg_ioctl(dxg->fd, LX_DXSUBMITCOMMAND, &req);
++}
++
++static VkResult
++dxg_queue_submit(struct tu_queue *queue, void *_submit,
++                 struct vk_sync_wait *waits, uint32_t wait_count,
++                 struct vk_sync_signal *signals, uint32_t signal_count,
++                 struct tu_u_trace_submission_data *u_trace_submission_data)
++{
++   struct tu_device *dev = queue->device;
++   struct tu_dxg_device *dxg = dev->dxg;
++   struct dxg_submit *submit = (struct dxg_submit *) _submit;
++
++   /* There is a single context which executes in submission order, so waits on
++    * earlier submissions are satisfied implicitly. Waits on unsubmitted work
++    * were already resolved by the common submit thread. */
++   for (uint32_t i = 0; i < wait_count; i++)
++      assert(container_of(waits[i].sync, struct dxg_sync, vk)->state !=
++             DXG_SYNC_UNSIGNALED);
++
++   uint32_t seqno = dxg->last_seqno;
++   uint32_t count = util_dynarray_num_elements(&submit->ibs, struct dxg_ib);
++
++   if (count) {
++      const struct dxg_ib *ibs = (const struct dxg_ib *) submit->ibs.data;
++      seqno++;
++
++      if (seqno > DXG_FENCE_SLOTS) {
++         VkResult result =
++            dxg_wait_seqno(dev, seqno - DXG_FENCE_SLOTS, UINT64_MAX);
++         if (result != VK_SUCCESS)
++            return result;
++      }
++
++      uint32_t offset =
++         4096 + (seqno % DXG_FENCE_SLOTS) * DXG_FENCE_SLOT_DWORDS * 4;
++      uint32_t *cs = (uint32_t *) ((char *) dxg->fence.map + offset);
++      cs[0] = pm4_pkt7_hdr(CP_EVENT_WRITE, 4);
++      /* No CP_EVENT_WRITE_0_TIMESTAMP: that would write the always-on counter
++       * instead of our seqno. */
++      cs[1] = CP_EVENT_WRITE_0_EVENT(CACHE_FLUSH_TS);
++      cs[2] = (uint32_t) dxg->fence.iova;
++      cs[3] = (uint32_t) (dxg->fence.iova >> 32);
++      cs[4] = seqno;
++
++      struct dxg_ib traced[DXG_MAX_IBS];
++      if (dxg->trace && count <= DXG_MAX_IBS / 2) {
++         uint32_t *m = (uint32_t *) dxg->fence.map;
++         m[1] = 0;
++         for (uint32_t i = 0; i < count; i++) {
++            uint32_t *mk = m + 64 + i * 4;
++            uint64_t va = dxg->fence.iova + (64 + i * 4) * 4;
++            mk[0] = pm4_pkt7_hdr(CP_MEM_WRITE, 3);
++            mk[1] = (uint32_t) dxg->fence.iova + 4;
++            mk[2] = (uint32_t) (dxg->fence.iova >> 32);
++            mk[3] = i + 1;
++            traced[i * 2] = ibs[i];
++            traced[i * 2 + 1] = {};
++            traced[i * 2 + 1].size_dwords = 4;
++            traced[i * 2 + 1].iova_lo = (uint32_t) va;
++            traced[i * 2 + 1].iova_hi = (uint32_t) (va >> 32);
++            uint32_t *dw = NULL;
++            uint64_t ib_va = ibs[i].iova_lo | (uint64_t) ibs[i].iova_hi << 32;
++            util_dynarray_foreach (&submit->cpu, uint32_t *, p) {
++               if (util_dynarray_num_elements(&submit->cpu, uint32_t *) &&
++                   p == util_dynarray_element(&submit->cpu, uint32_t *, i))
++                  dw = *p;
++            }
++            mesa_logi("dxg: IB %u va %" PRIx64 " dwords %u first %08x", i,
++                      ib_va, ibs[i].size_dwords, dw ? dw[0] : 0);
++            if (dw && debug_get_bool_option("TU_DXG_DUMP", false)) {
++               char name[64];
++               snprintf(name, sizeof(name), "/tmp/dxg-ib-%u-%u.bin", seqno, i);
++               FILE *f = fopen(name, "wb");
++               if (f) {
++                  fwrite(dw, 4, ibs[i].size_dwords, f);
++                  fclose(f);
++               }
++            }
++         }
++         dxg->trace_count = count;
++         ibs = traced;
++         count *= 2;
++      }
++
++      while (count > 0) {
++         struct dxg_ib chunk[DXG_MAX_IBS + 1];
++         uint32_t n = MIN2(count, dxg->max_ibs);
++         memcpy(chunk, ibs, n * sizeof(*ibs));
++         ibs += n;
++         count -= n;
++         if (count == 0) {
++            uint64_t iova = dxg->fence.iova + offset;
++            chunk[n] = {};
++            chunk[n].size_dwords = 5;
++            chunk[n].iova_lo = (uint32_t) iova;
++            chunk[n].iova_hi = (uint32_t) (iova >> 32);
++            n++;
++         }
++         if (dxg_submit_ibs(dxg, chunk, n) < 0)
++            return vk_device_set_lost(&dev->vk, "SUBMITCOMMAND failed: %s",
++                                      strerror(errno));
++      }
++
++      dxg->last_seqno = seqno;
++      p_atomic_set(&queue->fence, seqno);
++   }
++
++   for (uint32_t i = 0; i < signal_count; i++) {
++      struct dxg_sync *s = container_of(signals[i].sync, struct dxg_sync, vk);
++      s->seqno = seqno;
++      __sync_synchronize();
++      p_atomic_set(&s->state, DXG_SYNC_SEQNO);
++   }
++   return VK_SUCCESS;
++}
++
++static const struct tu_knl dxg_knl_funcs = {
++   .name = "dxg",
++
++   .device_init = dxg_device_init,
++   .device_finish = dxg_device_finish,
++   .device_get_gpu_timestamp = dxg_get_gpu_timestamp,
++   .device_get_suspend_count = dxg_get_suspend_count,
++   .device_check_status = dxg_check_status,
++   .submitqueue_new = dxg_submitqueue_new,
++   .submitqueue_close = dxg_submitqueue_close,
++   .bo_init = dxg_bo_init,
++   .bo_init_dmabuf = dxg_bo_init_dmabuf,
++   .bo_export_dmabuf = dxg_bo_export_dmabuf,
++   .bo_map = dxg_bo_map,
++   .bo_allow_dump = dxg_bo_allow_dump,
++   .bo_finish = dxg_bo_finish,
++   .submit_create = dxg_submit_create,
++   .submit_finish = dxg_submit_finish,
++   .submit_add_entries = dxg_submit_add_entries,
++   .submit_add_bind = dxg_submit_add_bind,
++   .queue_submit = dxg_queue_submit,
++   .queue_wait_fence = dxg_queue_wait_fence,
++   .sparse_vma_init = dxg_sparse_vma_init,
++   .sparse_vma_finish = dxg_sparse_vma_finish,
++};
++
++VkResult
++tu_knl_dxg_load(struct tu_instance *instance, int fd)
++{
++   struct d3dkmt_adapterinfo adapters[16] = {};
++   struct d3dkmt_enumadapters3 enum_adapters = {};
++   enum_adapters.adapter_count = ARRAY_SIZE(adapters);
++   enum_adapters.adapters = adapters;
++   if (dxg_ioctl(fd, LX_DXENUMADAPTERS3, &enum_adapters) < 0)
++      return VK_ERROR_INCOMPATIBLE_DRIVER;
++
++   uint32_t adapter = 0;
++   for (uint32_t i = 0; i < enum_adapters.adapter_count; i++) {
++      uint32_t ids[7] = {};
++      struct d3dkmt_queryadapterinfo query = {};
++      query.adapter = adapters[i].adapter_handle;
++      query.type = (enum kmtqueryadapterinfotype) 31; /* PHYSICALADAPTERDEVICEIDS */
++      query.private_data = ids;
++      query.private_data_size = sizeof(ids);
++      /* ACPI ids: vendor "QCOM", device "0636" (Snapdragon 8cx Gen 3). Other
++       * parts are untested, so don't touch them. */
++      if (dxg_ioctl(fd, LX_DXQUERYADAPTERINFO, &query) == 0 &&
++          ids[1] == 0x4d4f4351 && ids[2] == 0x36333630) {
++         adapter = adapters[i].adapter_handle.v;
++         break;
++      }
++   }
++   if (!adapter)
++      return VK_ERROR_INCOMPATIBLE_DRIVER;
++
++   struct tu_physical_device *device = (struct tu_physical_device *)
++      vk_zalloc(&instance->vk.alloc, sizeof(*device), 8,
++                VK_SYSTEM_ALLOCATION_SCOPE_INSTANCE);
++   if (!device)
++      return vk_error(instance, VK_ERROR_OUT_OF_HOST_MEMORY);
++
++   device->instance = instance;
++   device->master_fd = -1;
++   device->local_fd = fd;
++   device->kgsl_dma_fd = -1;
++   device->dxg_adapter = adapter;
++
++   /* Values the Linux msm driver uses for Adreno 690. */
++   device->dev_id.gpu_id = 690;
++   device->dev_id.chip_id = 0x06090000;
++   device->gmem_size = debug_get_num_option("TU_GMEM", 4 * 1024 * 1024);
++   device->gmem_base = 0x100000;
++   /* The GPU sometimes hangs in or after a binning pass here. The cause is not
++    * known. Rendering without one has been stable.
++    */
++   device->avoid_hw_binning = true;
++   device->uche_trap_base = 0x1fffffffff000ull;
++   device->ubwc_config.highest_bank_bit = 16;
++   device->ubwc_config.bank_swizzle_levels = 0x6;
++   device->ubwc_config.macrotile_mode = FDL_MACROTILE_8_CHANNEL;
++
++   device->submitqueue_priority_count = 1;
++   device->timeline_type = vk_sync_timeline_get_type(&dxg_sync_type);
++   device->sync_types[0] = &dxg_sync_type;
++   device->sync_types[1] = &device->timeline_type.sync;
++   device->sync_types[2] = NULL;
++
++   device->va_start = DXG_VA_START;
++   device->va_size = DXG_VA_SIZE;
++   device->has_iova_align = true;
++   device->is_perf_cntr_selectable = false;
++
++   device->heap.size = tu_get_system_heap_size(device);
++   device->heap.used = 0u;
++   device->heap.flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT;
++
++   instance->knl = &dxg_knl_funcs;
++
++   VkResult result = tu_physical_device_init(device, instance);
++   if (result != VK_SUCCESS) {
++      vk_free(&instance->vk.alloc, device);
++      return result;
++   }
++
++   list_addtail(&device->vk.link, &instance->vk.physical_devices.list);
++   return VK_SUCCESS;
++}
+diff --git a/src/freedreno/vulkan/tu_util.cc b/src/freedreno/vulkan/tu_util.cc
+index 01c7102..47afd0f 100644
+--- a/src/freedreno/vulkan/tu_util.cc
++++ b/src/freedreno/vulkan/tu_util.cc
+@@ -512,6 +512,8 @@ tu_tiling_config_update_binning(struct tu_vsc_config *vsc, const struct tu_devic
+       vsc->binning_useful = true;
+    if (TU_DEBUG(NOBIN))
+       vsc->binning_useful = false;
++   if (device->physical_device->avoid_hw_binning && !TU_DEBUG(FORCEBIN))
++      vsc->binning_possible = false;
+ }
+ 
+ void

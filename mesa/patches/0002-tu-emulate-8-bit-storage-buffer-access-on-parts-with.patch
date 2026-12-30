@@ -1,0 +1,129 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PJDHZZ <97653915+PJDHZZ@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 19:33:50 +0900
+Subject: [PATCH 2/3] tu: emulate 8-bit storage buffer access on parts without
+ it
+
+Byte loads become 16-bit loads plus a shift, byte stores become masked
+32-bit atomics. Buffer descriptor ranges are rounded up to whole elements,
+otherwise the hardware drops the last bytes of an odd-sized range.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/freedreno/ir3/ir3_nir.c               | 39 +++++++++++++++++++++++
+ src/freedreno/vulkan/tu_descriptor_set.cc | 12 +++++--
+ src/freedreno/vulkan/tu_device.cc         |  6 ++--
+ 3 files changed, 53 insertions(+), 4 deletions(-)
+
+diff --git a/src/freedreno/ir3/ir3_nir.c b/src/freedreno/ir3/ir3_nir.c
+index 4e1961f..1eb4aa6 100644
+--- a/src/freedreno/ir3/ir3_nir.c
++++ b/src/freedreno/ir3/ir3_nir.c
+@@ -721,6 +721,36 @@ ir3_nir_min_lod_workaround(nir_shader *shader)
+       nir_metadata_control_flow, NULL);
+ }
+ 
++/* For parts without 8-bit SSBO access: turn byte loads into 16-bit loads plus
++ * a shift and byte stores into masked 32-bit atomics.
++ */
++static nir_mem_access_size_align
++ir3_ssbo_no_8bit_size_align(nir_intrinsic_op intrin, uint8_t bytes,
++                            uint8_t bit_size, uint32_t align,
++                            uint32_t align_offset, bool offset_is_const,
++                            enum gl_access_qualifier access,
++                            const void *cb_data)
++{
++   nir_mem_access_size_align res =
++      ir3_mem_access_size_align(intrin, bytes, bit_size, align, align_offset,
++                                offset_is_const, access, cb_data);
++   if (res.bit_size != 8)
++      return res;
++
++   if (intrin == nir_intrinsic_store_ssbo) {
++      res.bit_size = 32;
++      res.num_components = 1;
++      res.align = 4;
++   } else {
++      bool unaligned = nir_combined_align(align, align_offset) < 2;
++      res.bit_size = 16;
++      res.num_components =
++         bytes == 1 ? 1 : MIN2(DIV_ROUND_UP(bytes, 2) + unaligned, 4);
++      res.align = 2;
++   }
++   return res;
++}
++
+ void
+ ir3_finalize_nir(struct ir3_compiler *compiler,
+                  const struct ir3_shader_nir_options *options,
+@@ -833,6 +863,15 @@ ir3_finalize_nir(struct ir3_compiler *compiler,
+    };
+    bool vectorize_progress = OPT(s, nir_opt_load_store_vectorize, &vectorize_opts);
+ 
++   if (!compiler->options.storage_8bit) {
++      nir_lower_mem_access_bit_sizes_options ssbo_8bit_options = {
++         .modes = nir_var_mem_ssbo,
++         .callback = ir3_ssbo_no_8bit_size_align,
++         .may_lower_unaligned_stores_to_atomics = true,
++      };
++      OPT(s, nir_lower_mem_access_bit_sizes, &ssbo_8bit_options);
++   }
++
+    if (idiv_progress || vectorize_progress)
+       ir3_optimize_loop(compiler, &optimize_options, s);
+ 
+diff --git a/src/freedreno/vulkan/tu_descriptor_set.cc b/src/freedreno/vulkan/tu_descriptor_set.cc
+index c892b4e..1e473f2 100644
+--- a/src/freedreno/vulkan/tu_descriptor_set.cc
++++ b/src/freedreno/vulkan/tu_descriptor_set.cc
+@@ -1157,8 +1157,16 @@ write_buffer_descriptor_addr(const struct tu_device *device,
+    uint64_t va = buffer_info->address;
+    uint32_t range = buffer_info->range;
+ 
++   /* The hardware drops a partial element at the end of the range. With 8-bit
++    * access emulated through wider elements that would lose the last bytes, so
++    * round up, as robustStorageBufferAccessSizeAlignment allows.
++    */
++   const bool emulate_8bit = info->props.storage_16bit && !info->props.storage_8bit;
++   const uint32_t range16 = emulate_8bit ? align(range, 2) : range;
++   const uint32_t range32 = emulate_8bit ? align(range, 4) : range;
++
+    if (info->props.storage_16bit) {
+-      fdl6_buffer_view_init<CHIP>(dst, PIPE_FORMAT_R16_UINT, tu_swiz(X, Y, Z, W), va, range, 1, ssbo_emulation_mode);
++      fdl6_buffer_view_init<CHIP>(dst, PIPE_FORMAT_R16_UINT, tu_swiz(X, Y, Z, W), va, range16, 1, ssbo_emulation_mode);
+       dst += FDL6_TEX_CONST_DWORDS;
+    }
+ 
+@@ -1166,7 +1174,7 @@ write_buffer_descriptor_addr(const struct tu_device *device,
+     * 16-bit descriptor cannot be used for 32-bit loads through isam.v.
+     */
+    if (!info->props.storage_16bit || !info->props.has_isam_v) {
+-      fdl6_buffer_view_init<CHIP>(dst, PIPE_FORMAT_R32_UINT, tu_swiz(X, Y, Z, W), va, range, 1, ssbo_emulation_mode);
++      fdl6_buffer_view_init<CHIP>(dst, PIPE_FORMAT_R32_UINT, tu_swiz(X, Y, Z, W), va, range32, 1, ssbo_emulation_mode);
+       dst += FDL6_TEX_CONST_DWORDS;
+    }
+ 
+diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.cc
+index efbf83b..56de7ab 100644
+--- a/src/freedreno/vulkan/tu_device.cc
++++ b/src/freedreno/vulkan/tu_device.cc
+@@ -216,7 +216,8 @@ get_device_extensions(const struct tu_physical_device *device,
+       (!device->info->props.has_sw_fuse || device->has_raytracing);
+ 
+    *ext = (struct vk_device_extension_table) { .table = {
+-      .KHR_8bit_storage = device->info->props.storage_8bit,
++      .KHR_8bit_storage = device->info->props.storage_8bit ||
++                          device->info->props.storage_16bit, /* emulated */
+       .KHR_16bit_storage = device->info->props.storage_16bit,
+       .KHR_acceleration_structure = has_raytracing,
+       .KHR_bind_memory2 = true,
+@@ -524,7 +525,8 @@ tu_get_features(struct tu_physical_device *pdevice,
+    /* Vulkan 1.2 */
+    features->samplerMirrorClampToEdge            = true;
+    features->drawIndirectCount                   = true;
+-   features->storageBuffer8BitAccess             = pdevice->info->props.storage_8bit;
++   features->storageBuffer8BitAccess             = pdevice->info->props.storage_8bit ||
++                                                   pdevice->info->props.storage_16bit;
+    features->uniformAndStorageBuffer8BitAccess   = false;
+    features->storagePushConstant8                = false;
+    features->shaderBufferInt64Atomics =

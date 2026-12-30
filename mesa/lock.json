@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "mesa": {
+    "version": "26.3.0-devel",
+    "url": "https://github.com/chaotic-cx/mesa-mirror",
+    "commit": "17ca6174dcc6cb22059ac343bc29f8af7800f42e"
+  },
+  "patches": [
+    {
+      "file": "0001-nir-fix-two-issues-hit-by-8-bit-code-on-ir3.patch",
+      "sha256": "6ec5d7c906e9ffd7d01cf942ccab93fe20f7785cddd0e5e38bfa2997ff0a7a3b"
+    },
+    {
+      "file": "0002-tu-emulate-8-bit-storage-buffer-access-on-parts-with.patch",
+      "sha256": "639d62106c5a8f76706527ddcc09858aee3ff5e29b9a02441c530298943f6c58"
+    },
+    {
+      "file": "0003-tu-add-a-kernel-backend-for-the-Windows-Adreno-drive.patch",
+      "sha256": "8d6d61258e2add1dafa09249cc63549c5646dc740d40ac624af87751a838944e"
+    }
+  ],
+  "result_tree": "4b1e2715a8929e5226f25c5aa42e1c59ea68ce8e"
+}
